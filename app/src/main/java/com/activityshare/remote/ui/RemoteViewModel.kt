@@ -17,6 +17,7 @@ import com.activityshare.remote.protocol.WireProtocol
 import com.activityshare.remote.service.HostSessionUiState
 import com.activityshare.remote.service.RemoteControlAccessibilityService
 import com.activityshare.remote.service.ScreenShareService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,7 +32,9 @@ data class PendingPinPrompt(
 )
 
 data class MainDashboardState(
+    val localDeviceId: String = "",
     val localDeviceName: String = "",
+    val firebaseDatabaseUrl: String = "",
     val accessibilityEnabled: Boolean = false,
     val autoConnectOnLaunch: Boolean = false,
     val autoAcceptTrusted: Boolean = true,
@@ -66,6 +69,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun observeAutoConnect() {
+        // 1. Auto-connect locally if discovered on Wi-Fi
         viewModelScope.launch {
             nsdManager.discoveredDevices.collectLatest { devices ->
                 if (didAttemptAutoConnect) return@collectLatest
@@ -82,13 +86,34 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+
+        // 2. Fallback to Internet Zero-Click Auto-Connect after brief Wi-Fi window
+        viewModelScope.launch {
+            if (!store.isAutoConnectOnLaunch()) return@launch
+            delay(1_800L)
+            if (didAttemptAutoConnect) return@launch
+            if (hostState.value.isSharing || viewerState.value.isConnected || viewerState.value.isConnecting) {
+                return@launch
+            }
+            val fbUrl = store.getFirebaseDatabaseUrl()
+            if (fbUrl.isBlank()) return@launch
+            val lastId = store.getLastConnectedDeviceId()
+            val internetTrusted = store.getTrustedDevices().let { list ->
+                list.firstOrNull { it.supportsInternet && (lastId == null || it.deviceId == lastId) }
+                    ?: list.firstOrNull { it.supportsInternet }
+            }
+            if (internetTrusted != null) {
+                didAttemptAutoConnect = true
+                connectInternet(internetTrusted.deviceId, pinOverride = null)
+            }
+        }
     }
 
     private fun observeViewerChanges() {
         viewModelScope.launch {
             viewerClient.state.collectLatest { state ->
                 if (state.isConnected) {
-                    _dashboard.value = loadDashboardState()
+                    _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
                     nsdManager.refreshPairingFlags()
                 }
             }
@@ -126,13 +151,34 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun connectTrustedQuick(trusted: TrustedDevice) {
         val liveMatch = discoveredDevices.value.firstOrNull { it.deviceId == trusted.deviceId }
-        val host = liveMatch?.hostAddress ?: trusted.lastHost
-        val port = liveMatch?.port ?: trusted.lastPort
-        if (host.isBlank()) return
-        viewerClient.connect(
-            hostAddress = host,
-            port = port,
-            knownDeviceId = trusted.deviceId
+        if (liveMatch != null) {
+            viewerClient.connect(
+                hostAddress = liveMatch.hostAddress,
+                port = liveMatch.port,
+                knownDeviceId = trusted.deviceId
+            )
+            return
+        }
+        val fbUrl = store.getFirebaseDatabaseUrl()
+        if (trusted.supportsInternet && fbUrl.isNotBlank()) {
+            connectInternet(trusted.deviceId, pinOverride = null)
+            return
+        }
+        if (trusted.lastHost.isNotBlank()) {
+            viewerClient.connect(
+                hostAddress = trusted.lastHost,
+                port = trusted.lastPort,
+                knownDeviceId = trusted.deviceId
+            )
+        }
+    }
+
+    fun connectInternet(hostDeviceId: String, pinOverride: String? = null) {
+        val fbUrl = store.getFirebaseDatabaseUrl()
+        viewerClient.connectViaInternet(
+            firebaseUrl = fbUrl,
+            hostDeviceId = hostDeviceId,
+            pinOverride = pinOverride
         )
     }
 
@@ -182,28 +228,33 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setLocalDeviceName(name: String) {
         store.setLocalDeviceName(name)
-        _dashboard.value = loadDashboardState()
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
+    }
+
+    fun setFirebaseDatabaseUrl(url: String) {
+        store.setFirebaseDatabaseUrl(url)
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
     }
 
     fun setAutoConnectOnLaunch(enabled: Boolean) {
         store.setAutoConnectOnLaunch(enabled)
-        _dashboard.value = loadDashboardState()
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
     }
 
     fun setAutoAcceptTrusted(enabled: Boolean) {
         store.setAutoAcceptTrusted(enabled)
-        _dashboard.value = loadDashboardState()
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
     }
 
     fun setQualityPreset(preset: QualityPreset) {
         store.setQualityPreset(preset)
-        _dashboard.value = loadDashboardState()
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
     }
 
     fun forgetTrustedDevice(deviceId: String) {
         store.removeTrustedDevice(deviceId)
         nsdManager.refreshPairingFlags()
-        _dashboard.value = loadDashboardState()
+        _dashboard.value = loadDashboardState(_dashboard.value.pendingPinPrompt)
     }
 
     fun openAccessibilitySettings() {
@@ -215,7 +266,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun loadDashboardState(pendingPinPrompt: PendingPinPrompt? = null): MainDashboardState {
         return MainDashboardState(
+            localDeviceId = store.getLocalDeviceId(),
             localDeviceName = store.getLocalDeviceName(),
+            firebaseDatabaseUrl = store.getFirebaseDatabaseUrl(),
             accessibilityEnabled = RemoteControlAccessibilityService.isEnabled(),
             autoConnectOnLaunch = store.isAutoConnectOnLaunch(),
             autoAcceptTrusted = store.isAutoAcceptTrusted(),

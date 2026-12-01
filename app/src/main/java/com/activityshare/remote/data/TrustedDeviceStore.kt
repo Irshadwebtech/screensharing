@@ -66,6 +66,14 @@ class TrustedDeviceStore(context: Context) {
         prefs.edit().putString(KEY_LAST_CONNECTED_ID, deviceId).apply()
     }
 
+    fun getFirebaseDatabaseUrl(): String =
+        prefs.getString(KEY_FIREBASE_URL, "").orEmpty()
+
+    fun setFirebaseDatabaseUrl(url: String) {
+        val normalized = normalizeFirebaseUrl(url)
+        prefs.edit().putString(KEY_FIREBASE_URL, normalized).apply()
+    }
+
     fun getTrustedDevices(): List<TrustedDevice> {
         val raw = prefs.getString(KEY_TRUSTED_DEVICES, null) ?: return emptyList()
         return runCatching {
@@ -79,7 +87,8 @@ class TrustedDeviceStore(context: Context) {
                             name = obj.getString("name"),
                             pairingSecret = obj.getString("pairingSecret"),
                             lastHost = obj.optString("lastHost", ""),
-                            lastPort = obj.optInt("lastPort", 48720)
+                            lastPort = obj.optInt("lastPort", 48720),
+                            supportsInternet = obj.optBoolean("supportsInternet", false)
                         )
                     )
                 }
@@ -127,6 +136,7 @@ class TrustedDeviceStore(context: Context) {
                     put("pairingSecret", device.pairingSecret)
                     put("lastHost", device.lastHost)
                     put("lastPort", device.lastPort)
+                    put("supportsInternet", device.supportsInternet)
                 }
             )
         }
@@ -141,6 +151,18 @@ class TrustedDeviceStore(context: Context) {
         private const val KEY_AUTO_ACCEPT_TRUSTED = "auto_accept_trusted"
         private const val KEY_QUALITY_PRESET = "quality_preset"
         private const val KEY_LAST_CONNECTED_ID = "last_connected_id"
+        private const val KEY_FIREBASE_URL = "firebase_database_url"
         private const val KEY_TRUSTED_DEVICES = "trusted_devices"
+
+        fun normalizeFirebaseUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            return withScheme.trimEnd('/')
+        }
     }
 }

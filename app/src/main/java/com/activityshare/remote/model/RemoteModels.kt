@@ -43,7 +43,8 @@ data class TrustedDevice(
     val name: String,
     val pairingSecret: String,
     val lastHost: String,
-    val lastPort: Int
+    val lastPort: Int,
+    val supportsInternet: Boolean = false
 )
 
 enum class GlobalNavAction(val code: Int) {

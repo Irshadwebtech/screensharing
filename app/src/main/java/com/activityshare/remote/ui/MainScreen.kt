@@ -20,12 +20,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.StopScreenShare
@@ -57,6 +59,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -78,9 +82,11 @@ fun MainScreen(
     onStopHostSharing: () -> Unit,
     onConnectDiscovered: (DiscoveredDevice) -> Unit,
     onConnectTrustedQuick: (TrustedDevice) -> Unit,
+    onConnectInternet: (String, String?) -> Unit,
     onConnectManual: (String, String, String) -> Unit,
     onRefreshDiscovery: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onSaveFirebaseUrl: (String) -> Unit,
     onToggleAutoConnectLaunch: (Boolean) -> Unit,
     onToggleAutoAcceptTrusted: (Boolean) -> Unit,
     onSelectQuality: (QualityPreset) -> Unit,
@@ -89,8 +95,17 @@ fun MainScreen(
     onSubmitPin: (String) -> Unit,
     onDismissPinPrompt: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     var showRenameDialog by remember { mutableStateOf(false) }
     var showManualConnect by remember { mutableStateOf(false) }
+    var showInternetPairForm by remember { mutableStateOf(false) }
+
+    var firebaseUrlInput by remember(dashboard.firebaseDatabaseUrl) {
+        mutableStateOf(dashboard.firebaseDatabaseUrl)
+    }
+    var remoteCodeInput by remember { mutableStateOf("") }
+    var remotePinInput by remember { mutableStateOf("") }
+
     var manualIp by remember { mutableStateOf("") }
     var manualPort by remember { mutableStateOf(WireProtocol.DEFAULT_PORT.toString()) }
     var manualPin by remember { mutableStateOf("") }
@@ -105,7 +120,7 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "This phone: ${dashboard.localDeviceName}",
+                            text = "${dashboard.localDeviceName} · Code: ${dashboard.localDeviceId}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -158,7 +173,11 @@ fun MainScreen(
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                         Text(
-                            text = "Connecting with one-tap...",
+                            text = if (viewerState.isInternetMode) {
+                                "Connecting to faraway phone via Firebase..."
+                            } else {
+                                "Connecting with one-tap..."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -166,7 +185,179 @@ fun MainScreen(
                 }
             }
 
-            // 1. ONE-TAP REMOTE ACCESS CARD
+            // 1. REMOTE INTERNET ACCESS (4G / DIFFERENT WI-FI) CARD
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Public,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text(
+                                text = "Faraway Phone (Any Wi-Fi / 4G / 5G)",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Control your other phone from anywhere via Firebase",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    // Show this phone's Device Code with copy button
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text(
+                                    text = "This Phone's Device Code",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = dashboard.localDeviceId,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(dashboard.localDeviceId))
+                                }
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy Device Code")
+                            }
+                        }
+                    }
+
+                    // Firebase RTDB URL setup (saved once)
+                    OutlinedTextField(
+                        value = firebaseUrlInput,
+                        onValueChange = { firebaseUrlInput = it },
+                        label = { Text("Firebase Realtime Database URL") },
+                        placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (firebaseUrlInput.trim() != dashboard.firebaseDatabaseUrl) {
+                        Button(
+                            onClick = { onSaveFirebaseUrl(firebaseUrlInput) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save Firebase URL")
+                        }
+                    } else if (dashboard.firebaseDatabaseUrl.isBlank()) {
+                        Text(
+                            text = "Paste your Firebase Realtime Database URL on both phones once to enable internet remote access.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    // Paired internet phones -> 1-Tap Connect!
+                    val internetPaired = dashboard.trustedDevices.filter { it.supportsInternet }
+                    if (dashboard.firebaseDatabaseUrl.isNotBlank() && internetPaired.isNotEmpty()) {
+                        internetPaired.forEach { trusted ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = trusted.name,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Code: ${trusted.deviceId} · Paired for Internet",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { onConnectInternet(trusted.deviceId, null) }
+                                    ) {
+                                        Text("1-Tap Connect")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (dashboard.firebaseDatabaseUrl.isNotBlank()) {
+                        TextButton(
+                            onClick = { showInternetPairForm = !showInternetPairForm },
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Pair a Faraway Phone")
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = if (showInternetPairForm) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showInternetPairForm) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = remoteCodeInput,
+                                    onValueChange = { remoteCodeInput = it },
+                                    label = { Text("Other Phone's Device Code") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = remotePinInput,
+                                    onValueChange = { if (it.length <= 6) remotePinInput = it },
+                                    label = { Text("6-Digit PIN (shown on other phone)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = {
+                                        onConnectInternet(remoteCodeInput.trim(), remotePinInput.trim())
+                                    },
+                                    enabled = remoteCodeInput.isNotBlank() && remotePinInput.length >= 4,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Pair & Connect Over Internet")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. LOCAL WI-FI / HOTSPOT ONE-TAP ACCESS CARD
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -188,12 +379,12 @@ fun MainScreen(
                         )
                         Column {
                             Text(
-                                text = "One-Tap Remote Access",
+                                text = "Nearby Wi-Fi / Hotspot (Fastest)",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Tap a nearby phone on the same Wi-Fi or hotspot",
+                                text = "Auto-discovers phones on the same Wi-Fi or hotspot",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -201,27 +392,11 @@ fun MainScreen(
                     }
 
                     if (discoveredDevices.isEmpty()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "Looking for your other phone...",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = "1. Open Activity Share on your other phone.\n2. Tap 'Share This Phone' on that phone.\n3. It will appear here automatically for 1-tap access.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        Text(
+                            text = "No nearby phones detected on local Wi-Fi yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     } else {
                         discoveredDevices.forEach { device ->
                             DiscoveredDeviceRow(
@@ -231,17 +406,11 @@ fun MainScreen(
                         }
                     }
 
-                    // Quick reconnect cards for saved devices not yet discovered via NSD
-                    val offlinePaired = dashboard.trustedDevices.filter { trusted ->
+                    val offlineLocal = dashboard.trustedDevices.filter { trusted ->
                         discoveredDevices.none { it.deviceId == trusted.deviceId } && trusted.lastHost.isNotBlank()
                     }
-                    if (offlinePaired.isNotEmpty()) {
-                        Text(
-                            text = "Saved Paired Phones (Last Wi-Fi IP)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        offlinePaired.forEach { trusted ->
+                    if (offlineLocal.isNotEmpty()) {
+                        offlineLocal.forEach { trusted ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
@@ -326,7 +495,7 @@ fun MainScreen(
                 }
             }
 
-            // 2. SHARE THIS PHONE (HOST) CARD
+            // 3. SHARE THIS PHONE (HOST) CARD
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -371,19 +540,21 @@ fun MainScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "First-Time Pairing PIN: ${hostState.pairingPin}",
+                                    text = "Pairing PIN: ${hostState.pairingPin}",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
-                                val ipLabel = hostState.ipAddresses.firstOrNull() ?: "Local Wi-Fi"
                                 Text(
-                                    text = "Address: $ipLabel:${hostState.port}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = "Device Code: ${dashboard.localDeviceId}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
+                                val ipLabel = hostState.ipAddresses.firstOrNull() ?: "Local Wi-Fi"
                                 Text(
-                                    text = "Paired phones connect with 1 tap without typing this PIN again.",
+                                    text = "Wi-Fi: $ipLabel:${hostState.port}" +
+                                        if (hostState.internetRelayActive) " · Internet Ready" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -410,7 +581,6 @@ fun MainScreen(
                         }
                     }
 
-                    // Accessibility permission row for Remote Touch
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                         shape = RoundedCornerShape(14.dp),
@@ -470,7 +640,7 @@ fun MainScreen(
                 }
             }
 
-            // 3. ZERO-CLICK AUTOMATION & QUALITY CARD
+            // 4. ZERO-CLICK AUTOMATION & QUALITY CARD
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -579,7 +749,7 @@ fun MainScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
-                                        text = device.name,
+                                        text = "${device.name} (${device.deviceId})",
                                         style = MaterialTheme.typography.bodyMedium
                                     )
                                     IconButton(onClick = { onForgetTrustedDevice(device.deviceId) }) {

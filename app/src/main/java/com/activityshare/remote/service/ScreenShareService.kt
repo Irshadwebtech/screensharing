@@ -28,6 +28,7 @@ import com.activityshare.remote.data.TrustedDeviceStore
 import com.activityshare.remote.model.QualityPreset
 import com.activityshare.remote.model.RemoteCommand
 import com.activityshare.remote.model.TrustedDevice
+import com.activityshare.remote.network.FirebaseRelayTransport
 import com.activityshare.remote.network.NetworkUtils
 import com.activityshare.remote.network.NsdDiscoveryManager
 import com.activityshare.remote.protocol.WireProtocol
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,14 +49,19 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 data class HostSessionUiState(
     val isSharing: Boolean = false,
+    val hostDeviceId: String = "",
     val port: Int = 0,
     val ipAddresses: List<String> = emptyList(),
     val pairingPin: String = "",
+    val internetRelayActive: Boolean = false,
     val connectedViewerName: String? = null,
     val statusMessage: String = "Ready to share"
 )
@@ -73,11 +80,19 @@ class ScreenShareService : Service() {
     private val activeClientOut = AtomicReference<DataOutputStream?>(null)
     private val activeClientSocket = AtomicReference<Socket?>(null)
 
+    private val internetViewerActive = AtomicBoolean(false)
+    private val internetUploadBusy = AtomicBoolean(false)
+    private val internetSeq = AtomicLong(0L)
+    private val authorizedInternetSecrets = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var lastInternetFrameAtMs = 0L
+
     private var captureWidth = 720
     private var captureHeight = 1280
-    private var lastFrameSentAtMs = 0L
+    private var lastLocalFrameAtMs = 0L
     private var qualityPreset = QualityPreset.BALANCED
     private var currentPin = ""
+    private var activeFirebaseUrl = ""
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -114,6 +129,7 @@ class ScreenShareService : Service() {
 
         qualityPreset = store.getQualityPreset()
         currentPin = store.generatePairingPin()
+        activeFirebaseUrl = store.getFirebaseDatabaseUrl()
 
         val notification = buildNotification("Waiting for your other phone...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -152,7 +168,6 @@ class ScreenShareService : Service() {
         val scale = qualityPreset.maxWidth.toFloat() / realW.toFloat()
         captureWidth = (realW * scale).roundToInt().coerceAtLeast(320)
         captureHeight = (realH * scale).roundToInt().coerceAtLeast(480)
-        // Ensure even dimensions for hardware compatibility
         if (captureWidth % 2 != 0) captureWidth -= 1
         if (captureHeight % 2 != 0) captureHeight -= 1
 
@@ -163,12 +178,21 @@ class ScreenShareService : Service() {
         reader.setOnImageAvailableListener({ imgReader ->
             val image = imgReader.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
-                val out = activeClientOut.get() ?: return@setOnImageAvailableListener
-                val now = System.currentTimeMillis()
-                if (now - lastFrameSentAtMs < qualityPreset.minFrameIntervalMs) {
+                val localOut = activeClientOut.get()
+                val wantInternet = internetViewerActive.get() && activeFirebaseUrl.isNotBlank()
+                if (localOut == null && !wantInternet) {
                     return@setOnImageAvailableListener
                 }
-                lastFrameSentAtMs = now
+
+                val now = System.currentTimeMillis()
+                val sendLocal = localOut != null && (now - lastLocalFrameAtMs >= qualityPreset.minFrameIntervalMs)
+                val sendInternet = wantInternet &&
+                    !internetUploadBusy.get() &&
+                    (now - lastInternetFrameAtMs >= INTERNET_MIN_FRAME_MS)
+
+                if (!sendLocal && !sendInternet) {
+                    return@setOnImageAvailableListener
+                }
 
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -192,20 +216,52 @@ class ScreenShareService : Service() {
                     fullBitmap
                 }
 
-                val jpegStream = ByteArrayOutputStream()
-                frameBitmap.compress(Bitmap.CompressFormat.JPEG, qualityPreset.jpegQuality, jpegStream)
-                frameBitmap.recycle()
-
-                val bytes = jpegStream.toByteArray()
-                scope.launch {
-                    runCatching {
-                        synchronized(out) {
-                            WireProtocol.writeFrame(out, bytes)
+                if (sendLocal && localOut != null) {
+                    lastLocalFrameAtMs = now
+                    val jpegStream = ByteArrayOutputStream()
+                    frameBitmap.compress(Bitmap.CompressFormat.JPEG, qualityPreset.jpegQuality, jpegStream)
+                    val localBytes = jpegStream.toByteArray()
+                    scope.launch {
+                        runCatching {
+                            synchronized(localOut) {
+                                WireProtocol.writeFrame(localOut, localBytes)
+                            }
+                        }.onFailure {
+                            closeActiveViewer("Waiting for 1-tap connection...")
                         }
-                    }.onFailure {
-                        closeActiveViewer("Viewer disconnected")
                     }
                 }
+
+                if (sendInternet) {
+                    lastInternetFrameAtMs = now
+                    internetUploadBusy.set(true)
+                    val internetStream = ByteArrayOutputStream()
+                    val inetQuality = qualityPreset.jpegQuality.coerceAtMost(44)
+                    frameBitmap.compress(Bitmap.CompressFormat.JPEG, inetQuality, internetStream)
+                    val inetBytes = internetStream.toByteArray()
+                    val seq = internetSeq.incrementAndGet()
+                    val hostId = store.getLocalDeviceId()
+                    val fbUrl = activeFirebaseUrl
+                    val w = captureWidth
+                    val h = captureHeight
+                    scope.launch {
+                        try {
+                            FirebaseRelayTransport.uploadFrame(
+                                baseUrl = fbUrl,
+                                hostId = hostId,
+                                seq = seq,
+                                width = w,
+                                height = h,
+                                remoteTouch = RemoteControlAccessibilityService.isEnabled(),
+                                jpegBytes = inetBytes
+                            )
+                        } finally {
+                            internetUploadBusy.set(false)
+                        }
+                    }
+                }
+
+                frameBitmap.recycle()
             } finally {
                 image.close()
             }
@@ -223,6 +279,9 @@ class ScreenShareService : Service() {
         )
 
         startTcpServer()
+        if (activeFirebaseUrl.isNotBlank()) {
+            startFirebaseRelayLoop()
+        }
     }
 
     private fun startTcpServer() {
@@ -236,11 +295,17 @@ class ScreenShareService : Service() {
             nsdManager.registerHost(store.getLocalDeviceName(), port)
             _hostState.value = HostSessionUiState(
                 isSharing = true,
+                hostDeviceId = store.getLocalDeviceId(),
                 port = port,
                 ipAddresses = ips,
                 pairingPin = currentPin,
+                internetRelayActive = activeFirebaseUrl.isNotBlank(),
                 connectedViewerName = null,
-                statusMessage = "Waiting for 1-tap connection..."
+                statusMessage = if (activeFirebaseUrl.isNotBlank()) {
+                    "Live on Wi-Fi & Internet (Firebase)"
+                } else {
+                    "Waiting for 1-tap connection..."
+                }
             )
 
             while (isActive && !server.isClosed) {
@@ -250,6 +315,142 @@ class ScreenShareService : Service() {
                 }
             }
         }
+    }
+
+    private fun startFirebaseRelayLoop() {
+        val fbUrl = activeFirebaseUrl
+        val hostId = store.getLocalDeviceId()
+
+        // Seed authorized secrets from already paired devices if auto-accept is on
+        if (store.isAutoAcceptTrusted()) {
+            store.getTrustedDevices().forEach {
+                authorizedInternetSecrets.add(it.pairingSecret)
+            }
+        }
+
+        scope.launch {
+            var lastStatusPing = 0L
+            while (isActive && _hostState.value.isSharing) {
+                val now = System.currentTimeMillis()
+                if (now - lastStatusPing >= 4_000L) {
+                    lastStatusPing = now
+                    FirebaseRelayTransport.putRoomStatus(
+                        baseUrl = fbUrl,
+                        status = FirebaseRelayTransport.RoomStatus(
+                            hostId = hostId,
+                            hostName = store.getLocalDeviceName(),
+                            online = true,
+                            width = captureWidth,
+                            height = captureHeight,
+                            remoteTouch = RemoteControlAccessibilityService.isEnabled(),
+                            updatedAt = now
+                        )
+                    )
+                }
+
+                // 1. Process incoming auth requests
+                val authRequests = FirebaseRelayTransport.pollAuthRequests(fbUrl, hostId)
+                for (req in authRequests) {
+                    val trusted = store.findTrustedDevice(req.viewerId)
+                    val isTrustedMatch = trusted != null &&
+                        store.isAutoAcceptTrusted() &&
+                        req.credential == trusted.pairingSecret
+                    val isPinMatch = req.credential == currentPin
+
+                    if (isTrustedMatch || isPinMatch) {
+                        val secretToUse = trusted?.pairingSecret ?: store.generatePairingSecret()
+                        authorizedInternetSecrets.add(secretToUse)
+                        store.saveTrustedDevice(
+                            TrustedDevice(
+                                deviceId = req.viewerId,
+                                name = req.viewerName.ifBlank { "Remote Phone" },
+                                pairingSecret = secretToUse,
+                                lastHost = trusted?.lastHost.orEmpty(),
+                                lastPort = trusted?.lastPort ?: WireProtocol.DEFAULT_PORT,
+                                supportsInternet = true
+                            )
+                        )
+                        FirebaseRelayTransport.writeAuthResponse(
+                            baseUrl = fbUrl,
+                            hostId = hostId,
+                            viewerId = req.viewerId,
+                            resp = FirebaseRelayTransport.AuthResponse(
+                                accepted = true,
+                                hostId = hostId,
+                                hostName = store.getLocalDeviceName(),
+                                secret = secretToUse,
+                                error = "",
+                                ts = System.currentTimeMillis()
+                            )
+                        )
+                    } else {
+                        FirebaseRelayTransport.writeAuthResponse(
+                            baseUrl = fbUrl,
+                            hostId = hostId,
+                            viewerId = req.viewerId,
+                            resp = FirebaseRelayTransport.AuthResponse(
+                                accepted = false,
+                                hostId = hostId,
+                                hostName = store.getLocalDeviceName(),
+                                secret = "",
+                                error = "Incorrect pairing PIN. Check the 6-digit PIN on the host phone.",
+                                ts = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    FirebaseRelayTransport.deleteAuthRequest(fbUrl, hostId, req.viewerId)
+                }
+
+                // 2. Check active viewer heartbeat
+                val hb = FirebaseRelayTransport.readViewerHeartbeat(fbUrl, hostId)
+                val hbFresh = hb != null &&
+                    (System.currentTimeMillis() - hb.ts) < 12_000L &&
+                    isValidInternetSecret(hb.secret)
+
+                if (hbFresh && hb != null) {
+                    if (!internetViewerActive.getAndSet(true)) {
+                        val name = hb.viewerName.ifBlank { "Internet Viewer" }
+                        _hostState.value = _hostState.value.copy(
+                            connectedViewerName = name,
+                            statusMessage = "Connected over Internet to $name"
+                        )
+                        updateNotification("Sharing over Internet with $name")
+                    }
+
+                    // 3. Poll and execute remote commands
+                    val cmds = FirebaseRelayTransport.pollCommands(fbUrl, hostId)
+                    if (cmds.isNotEmpty()) {
+                        val keysToDelete = mutableListOf<String>()
+                        for (queued in cmds) {
+                            keysToDelete.add(queued.key)
+                            if (isValidInternetSecret(queued.secret)) {
+                                dispatchRemoteCommand(queued.command)
+                            }
+                        }
+                        FirebaseRelayTransport.deleteCommands(fbUrl, hostId, keysToDelete)
+                        // Trigger an immediate fresh frame upload after remote touch
+                        lastInternetFrameAtMs = 0L
+                    }
+                    delay(140L)
+                } else {
+                    if (internetViewerActive.getAndSet(false) && activeClientOut.get() == null) {
+                        _hostState.value = _hostState.value.copy(
+                            connectedViewerName = null,
+                            statusMessage = "Live on Wi-Fi & Internet (Firebase)"
+                        )
+                        updateNotification("Waiting for your other phone...")
+                    }
+                    delay(750L)
+                }
+            }
+        }
+    }
+
+    private fun isValidInternetSecret(secret: String): Boolean {
+        if (secret.isBlank()) return false
+        if (authorizedInternetSecrets.contains(secret)) return true
+        return store.isAutoAcceptTrusted() &&
+            store.getTrustedDevices().any { it.pairingSecret == secret }
     }
 
     private fun handleClientConnection(socket: Socket) {
@@ -289,7 +490,8 @@ class ScreenShareService : Service() {
                     name = authReq.deviceName.ifBlank { "Paired Phone" },
                     pairingSecret = secretToUse,
                     lastHost = socket.inetAddress.hostAddress.orEmpty(),
-                    lastPort = serverSocket?.localPort ?: WireProtocol.DEFAULT_PORT
+                    lastPort = serverSocket?.localPort ?: WireProtocol.DEFAULT_PORT,
+                    supportsInternet = trusted?.supportsInternet ?: (activeFirebaseUrl.isNotBlank())
                 )
             )
             nsdManager.refreshPairingFlags()
@@ -328,7 +530,20 @@ class ScreenShareService : Service() {
             socket.soTimeout = 0
             while (!socket.isClosed) {
                 val cmd = WireProtocol.readCommand(input)
-                handleRemoteCommand(cmd, output)
+                if (cmd is RemoteCommand.Ping) {
+                    runCatching {
+                        synchronized(output) {
+                            WireProtocol.writeScreenInfo(
+                                output,
+                                captureWidth,
+                                captureHeight,
+                                RemoteControlAccessibilityService.isEnabled()
+                            )
+                        }
+                    }
+                } else {
+                    dispatchRemoteCommand(cmd)
+                }
             }
         }.onFailure {
             if (activeClientSocket.get() === socket) {
@@ -339,30 +554,19 @@ class ScreenShareService : Service() {
         }
     }
 
-    private fun handleRemoteCommand(command: RemoteCommand, output: DataOutputStream) {
-        val accessibility = RemoteControlAccessibilityService.instance
+    private fun dispatchRemoteCommand(command: RemoteCommand) {
+        val accessibility = RemoteControlAccessibilityService.instance ?: return
         when (command) {
-            is RemoteCommand.Tap -> accessibility?.performTap(command.xNorm, command.yNorm)
-            is RemoteCommand.Swipe -> accessibility?.performSwipe(
+            is RemoteCommand.Tap -> accessibility.performTap(command.xNorm, command.yNorm)
+            is RemoteCommand.Swipe -> accessibility.performSwipe(
                 command.startXNorm,
                 command.startYNorm,
                 command.endXNorm,
                 command.endYNorm,
                 command.durationMs
             )
-            is RemoteCommand.GlobalAction -> accessibility?.performNavAction(command.action)
-            RemoteCommand.Ping -> {
-                runCatching {
-                    synchronized(output) {
-                        WireProtocol.writeScreenInfo(
-                            output,
-                            captureWidth,
-                            captureHeight,
-                            RemoteControlAccessibilityService.isEnabled()
-                        )
-                    }
-                }
-            }
+            is RemoteCommand.GlobalAction -> accessibility.performNavAction(command.action)
+            RemoteCommand.Ping -> Unit
         }
     }
 
@@ -387,6 +591,14 @@ class ScreenShareService : Service() {
     }
 
     private fun cleanupResources(reason: String) {
+        val fbUrl = activeFirebaseUrl
+        val hostId = if (::store.isInitialized) store.getLocalDeviceId() else ""
+        if (fbUrl.isNotBlank() && hostId.isNotBlank()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                FirebaseRelayTransport.clearRoomOnline(fbUrl, hostId)
+            }
+        }
+        internetViewerActive.set(false)
         nsdManager.unregisterHost()
         closeActiveViewer(null)
         runCatching { serverSocket?.close() }
@@ -402,6 +614,7 @@ class ScreenShareService : Service() {
         mediaProjection = null
         _hostState.value = HostSessionUiState(
             isSharing = false,
+            hostDeviceId = hostId,
             statusMessage = reason
         )
     }
@@ -463,6 +676,7 @@ class ScreenShareService : Service() {
     companion object {
         private const val CHANNEL_ID = "activity_share_live"
         private const val NOTIFICATION_ID = 1001
+        private const val INTERNET_MIN_FRAME_MS = 240L
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
         const val ACTION_STOP = "com.activityshare.remote.ACTION_STOP_SHARE"

@@ -161,7 +161,10 @@ fun ViewerCanvasScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = state.connectedHostName.ifBlank { "Remote Phone" },
+                    text = buildString {
+                        append(state.connectedHostName.ifBlank { "Remote Phone" })
+                        append(if (state.isInternetMode) " · Internet" else " · Wi-Fi")
+                    },
                     color = Color.White,
                     style = MaterialTheme.typography.labelLarge
                 )
