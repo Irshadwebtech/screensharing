@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Activity Share</string>
+    <string name="accessibility_service_label">Activity Share Remote Touch</string>
+    <string name="accessibility_service_description">Allows your paired trusted phone to send taps, swipes, and navigation actions (Back, Home, Recents) only while screen sharing is active.</string>
+</resources>
