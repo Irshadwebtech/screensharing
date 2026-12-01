@@ -1,0 +1,7 @@
+{
+  "name": "Activity Share",
+  "description": "Privacy-first native Android screen-time analytics and user-controlled activity sharing powered by Kotlin, Jetpack Compose, and Firebase.",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
